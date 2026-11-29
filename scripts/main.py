@@ -7,9 +7,10 @@ from datetime import datetime, timezone, timedelta
 from google import genai
 from google.genai import types
 
-# 指定スレURL（空文字 "" にすると板一覧から「アウトランダーズ」の現行スレを自動検索）
-TARGET_THREAD_URL = "https://krsw.5ch.io/test/read.cgi/gamesm/1795777624/l50"
+# 5chスマホゲーム板のURL設定
+BOARD_BASE_URL = "https://krsw.5ch.io/test/read.cgi/gamesm"
 BOARD_SUBBACK_URL = "https://krsw.5ch.io/gamesm/subback.html"
+FALLBACK_THREAD_ID = "1795777624"  # 一覧取得失敗時の保険用スレID
 
 SOURCE_FILE = "scripts/source.txt"
 POSTS_FILE = "docs/posts.json"
@@ -23,7 +24,7 @@ HEADERS = {
 
 def fetch_html(url):
     req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=15) as res:
+    with urllib.request.urlopen(req, timeout=20) as res:
         raw = res.read()
         for enc in ("utf-8", "cp932", "shift_jis", "euc-jp"):
             try:
@@ -33,14 +34,28 @@ def fetch_html(url):
         return raw.decode("utf-8", errors="replace")
 
 
-def find_latest_thread_url():
-    """板のsubback.htmlから「アウトランダーズ」の現行スレURLを自動取得"""
-    subback_html = fetch_html(BOARD_SUBBACK_URL)
-    matches = re.findall(r'<a href="(\d+)/l50">([^<]+)</a>', subback_html)
-    for thread_id, title in matches:
-        if "アウトランダーズ" in title:
-            return f"https://krsw.5ch.io/test/read.cgi/gamesm/{thread_id}/"
-    return None
+def find_outlanders_threads():
+    """subback.htmlから「アウトランダーズ」を含むスレッド一覧を新しい順（ID降順）に取得"""
+    found = []
+    try:
+        subback_html = fetch_html(BOARD_SUBBACK_URL)
+        # 例: <a href="1795777624/l50">【MHO】モンスターハンターアウトランダーズ Part12</a>
+        matches = re.findall(r'<a href="(\d+)(?:/[^"]*)?">([^<]+)</a>', subback_html)
+        for thread_id, title in matches:
+            if "アウトランダーズ" in title:
+                found.append((int(thread_id), f"{BOARD_BASE_URL}/{thread_id}/", html.unescape(title)))
+    except Exception as e:
+        print(f"Failed to fetch subback.html: {e}")
+
+    # スレッドIDの大きい順（最新スレ優先）にソート
+    found.sort(key=lambda x: x[0], reverse=True)
+
+    # 見つからなかった場合や保険として既存スレを追加
+    ids = {x[0] for x in found}
+    if int(FALLBACK_THREAD_ID) not in ids:
+        found.append((int(FALLBACK_THREAD_ID), f"{BOARD_BASE_URL}/{FALLBACK_THREAD_ID}/", "fallback"))
+
+    return [url for _, url, _ in found]
 
 
 def parse_5ch_thread(thread_html):
@@ -75,30 +90,26 @@ def parse_5ch_thread(thread_html):
     return "\n\n".join(posts_text)
 
 
-def get_thread_content():
-    """5chから直接取得を試み、失敗時はsource.txtへフォールバック"""
-    url = TARGET_THREAD_URL.strip()
-    try:
-        if not url:
-            url = find_latest_thread_url() or ""
-        if url:
-            clean_url = re.sub(r"/l\d+$", "/", url)
-            if not clean_url.endswith("/"):
-                clean_url += "/"
+def get_candidate_threads():
+    """最新スレから順にHTMLを取得し、(解析テキスト, スレURL) のリストを返す"""
+    thread_urls = find_outlanders_threads()
+    candidates = []
+
+    for url in thread_urls[:3]:  # 最新スレ〜最大3スレ分まで確認
+        try:
             raw_html = fetch_html(url)
             parsed_text = parse_5ch_thread(raw_html)
-            if len(parsed_text) > 200:
-                print(f"Fetched thread directly from: {clean_url}")
-                return parsed_text, clean_url
-    except Exception as e:
-        print(f"Direct 5ch fetch failed ({e}), falling back to {SOURCE_FILE}...")
+            if len(parsed_text) > 300:
+                print(f"Fetched thread ({len(parsed_text)} chars): {url}")
+                candidates.append((parsed_text, url))
+        except Exception as e:
+            print(f"Failed to fetch {url}: {e}")
 
-    if os.path.exists(SOURCE_FILE):
+    if not candidates and os.path.exists(SOURCE_FILE):
         with open(SOURCE_FILE, "r", encoding="utf-8") as f:
-            fallback_url = re.sub(r"/l\d+$", "/", TARGET_THREAD_URL.strip()) if TARGET_THREAD_URL else ""
-            return f.read().strip(), fallback_url
+            candidates.append((f.read().strip(), f"{BOARD_BASE_URL}/{FALLBACK_THREAD_ID}/"))
 
-    return "", ""
+    return candidates
 
 
 def load_existing_posts():
@@ -112,26 +123,8 @@ def load_existing_posts():
         return []
 
 
-def extract_used_info(posts):
-    used_titles = []
-    used_res_nums = set()
-
-    for post in posts[:30]:
-        title = post.get("title", "")
-        if title:
-            used_titles.append(title)
-
-        for c in post.get("comments", []):
-            if isinstance(c, dict):
-                num = str(c.get("num", "")).strip()
-                if num:
-                    used_res_nums.add(num)
-            elif isinstance(c, str):
-                m = re.match(r"^(\d+)\s*[:：]", c.strip())
-                if m:
-                    used_res_nums.add(m.group(1))
-
-    return used_titles, sorted(list(used_res_nums))
+def extract_used_titles(posts):
+    return [p.get("title", "") for p in posts[:40] if p.get("title")]
 
 
 def main():
@@ -139,40 +132,14 @@ def main():
     if not api_key:
         raise ValueError("GEMINI_API_KEY is not set.")
 
-    raw_thread_text, source_url = get_thread_content()
-    if not raw_thread_text:
+    candidates = get_candidate_threads()
+    if not candidates:
         print("No thread text available. Exiting.")
         return
 
     existing_posts = load_existing_posts()
-    used_titles, used_res_nums = extract_used_info(existing_posts)
-
+    used_titles = extract_used_titles(existing_posts)
     client = genai.Client(api_key=api_key)
-
-    prompt = f"""
-あなたは『FGO攻略まとめ隊（fgo.news）』のような人気ゲーム系5chまとめサイトの熟練編集者です。
-以下のスレッド本文から、まだ記事化されていない「1つの明確な話題」だけを抽出し、読者がテンポよく読めるまとめ記事JSONを作成してください。
-
-【絶対厳守ルール】
-1. **1つの話題に絞る（別話題の混在禁止）**：
-   - スレッド内の別の質問や無関係な雑談を穴埋めで混ぜないこと。選んだテーマに直接関係するレスだけを抜粋すること（4〜10レス程度で十分）。
-2. **1レス目とタイトルの完全一致**：
-   - `comments` の **1番目（先頭）** には、必ずその話題の起点（質問・報告・ネタ振り）となるレスを置くこと。
-   - `title` は **1レス目の内容・主張をそのまま反映した見出し** にすること（20〜30文字程度、問いかけやリアクション調）。
-3. **既存記事との重複禁止**：
-   - 以下の既存タイトル・使用済みレス番号と話題やレスが被らないようにすること。
-     - 既存タイトル一覧: {json.dumps(used_titles, ensure_ascii=False)}
-     - 使用済みレス番号: {json.dumps(used_res_nums, ensure_ascii=False)}
-4. **fgo.news風の文字強調（highlight）を必ず設定**：
-   - 各レスの `highlight` は必ず以下の4種類から選び、記事全体の半分程度にメリハリをつけること（すべて `"none"` にするのは禁止）：
-     - `"red"`：一番の核心・重要攻略情報・衝撃レス（大文字・赤太字）
-     - `"blue"`：記事のオチ・秀逸なボケやツッコミ・笑い（中大文字・青太字）
-     - `"bold"`：話の要点・共感を集める意見（黒太字）
-     - `"none"`：通常の繋ぎレス（通常文字）
-
-【スレッド本文】
-{raw_thread_text[-25000:]}
-"""
 
     response_schema = types.Schema(
         type=types.Type.OBJECT,
@@ -180,6 +147,7 @@ def main():
             "title": types.Schema(type=types.Type.STRING),
             "comments": types.Schema(
                 type=types.Type.ARRAY,
+                min_items=10,
                 items=types.Schema(
                     type=types.Type.OBJECT,
                     properties={
@@ -199,37 +167,68 @@ def main():
         required=["title", "comments"],
     )
 
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=response_schema,
-            temperature=0.4,
-        ),
-    )
+    # 最新スレから順に、10レス以上の新しい話題が作れるスレを探す
+    for raw_thread_text, source_url in candidates:
+        prompt = f"""
+あなたは『FGO攻略まとめ隊（fgo.news）』のような人気ゲーム系5chまとめサイトの熟練編集者です。
+以下のスレッド本文から、まだ記事化されていない「1つの明確な話題」だけを抽出し、読者がテンポよく読めるまとめ記事JSONを作成してください。
 
-    new_article = json.loads(response.text.strip())
+【絶対厳守ルール】
+1. **必ず10レス以上（10〜18レス）を収録すること**：
+   - `comments` 配列の要素数は **必ず10個以上** にすること（9個以下は絶対不可）。
+   - 1つの話題を中心に、その前後の反応・議論・オチまで含めて10〜18レスになるよう構成すること。
+2. **1レス目とタイトルの完全一致**：
+   - `comments` の **1番目（先頭）** には、必ずその話題の起点（質問・報告・ネタ振り）となるレスを置くこと。
+   - `title` は **1レス目の内容・主張をそのまま反映した見出し** にすること（20〜30文字程度、問いかけやリアクション調）。
+3. **既存タイトルとの重複禁止**：
+   - 以下の既存タイトルと話題が被らないようにすること。
+     - 既存タイトル一覧: {json.dumps(used_titles, ensure_ascii=False)}
+4. **fgo.news風の文字強調（highlight）を必ず設定**：
+   - 各レスの `highlight` は必ず以下の4種類から選び、記事全体の4〜5割にメリハリをつけること：
+     - `"red"`：一番の核心・重要攻略情報・衝撃レス（大文字・赤太字）
+     - `"blue"`：記事のオチ・秀逸なボケやツッコミ・笑い（中大文字・青太字）
+     - `"bold"`：話の要点・共感を集める意見（黒太字）
+     - `"none"`：通常の繋ぎレス（通常文字）
 
-    if not new_article.get("title") or not new_article.get("comments"):
-        raise ValueError("Generated JSON is missing 'title' or 'comments'.")
+【スレッド本文】
+{raw_thread_text[-40000:]}
+"""
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=response_schema,
+                    temperature=0.4,
+                ),
+            )
+            new_article = json.loads(response.text.strip())
+            comments = new_article.get("comments", [])
 
-    now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M")
-    formatted_post = {
-        "id": datetime.now(JST).strftime("%Y%m%d%H%M%S"),
-        "title": new_article["title"].strip(),
-        "date": now_str,
-        "source_url": source_url,
-        "comments": new_article["comments"],
-    }
+            if new_article.get("title") and len(comments) >= 10:
+                now_str = datetime.now(JST).strftime("%Y/%m/%d %H:%M")
+                formatted_post = {
+                    "id": datetime.now(JST).strftime("%Y%m%d%H%M%S"),
+                    "title": new_article["title"].strip(),
+                    "date": now_str,
+                    "source_url": source_url,
+                    "comments": comments,
+                }
 
-    updated_posts = [formatted_post] + existing_posts
+                updated_posts = [formatted_post] + existing_posts
+                os.makedirs(os.path.dirname(POSTS_FILE), exist_ok=True)
+                with open(POSTS_FILE, "w", encoding="utf-8") as f:
+                    json.dump(updated_posts, f, ensure_ascii=False, indent=2)
 
-    os.makedirs(os.path.dirname(POSTS_FILE), exist_ok=True)
-    with open(POSTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(updated_posts, f, ensure_ascii=False, indent=2)
+                print(f"Successfully added article ({len(comments)} comments) from {source_url}: {formatted_post['title']}")
+                return
+            else:
+                print(f"Skipped {source_url}: generated only {len(comments)} comments (need >= 10).")
+        except Exception as e:
+            print(f"Error processing {source_url}: {e}")
 
-    print(f"Successfully added article: {formatted_post['title']}")
+    raise RuntimeError("Could not generate a new article with at least 10 comments from any candidate thread.")
 
 
 if __name__ == "__main__":
